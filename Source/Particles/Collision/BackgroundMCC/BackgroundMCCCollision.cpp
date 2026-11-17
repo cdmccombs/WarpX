@@ -397,6 +397,14 @@ void BackgroundMCCCollision::doBackgroundCollisionsWithinTile
                                   // is computed as the second product but discarded.
                                   amrex::ParticleReal u1x_out, u1y_out, u1z_out;
                                   amrex::ParticleReal u2x_out, u2y_out, u2z_out;
+                                  // For the screened Rutherford angle model, evaluate the
+                                  // screening parameter at the collision energy (in eV);
+                                  // it is unused (and left at zero) for all other models.
+                                  const amrex::ParticleReal eta =
+                                      (scattering_process.m_scattering_angle_model
+                                       == ScatteringAngleModel::Screened_Rutherford)
+                                      ? scattering_process.getEta(static_cast<amrex::ParticleReal>(E_coll))
+                                      : amrex::ParticleReal(0);
                                   TwoProductComputeProductMomenta(
                                       ux[ip], uy[ip], uz[ip], m,
                                       ua_x, ua_y, ua_z, M,
@@ -406,7 +414,7 @@ void BackgroundMCCCollision::doBackgroundCollisionsWithinTile
                                       scattering_process.m_scattering_angle_model, // angular distribution of the products in the center-of-mass frame
                                       ScatteringUtils::AnisotropicCoefficientTable{}, // pass empty table because Legendre-based anisotropic scattering is unsupported for background MCC
                                       /*energy_range_status=*/nullptr,
-                                      engine);
+                                      engine, eta);
 
                                   // update projectile velocity with new components in labframe
                                   // (the background-gas recoil u2*_out is discarded)

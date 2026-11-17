@@ -51,6 +51,9 @@ namespace {
      * @param[in] anisotropic_coefficients table of energy-dependent anisotropic coefficients
      * @param[out] energy_range_status per-event status: -1 below, 0 within, 1 above
      * @param[in] engine the random engine (used to calculate the angle of emission of the products)
+     * @param[in] eta screening parameter of the screened Rutherford model, evaluated at the
+     *            collision energy. Only used when `scattering_angle_model` is
+     *            `Screened_Rutherford`; ignored (and may be left at its default) otherwise.
      */
     AMREX_GPU_HOST_DEVICE AMREX_INLINE
     void TwoProductComputeProductMomenta (
@@ -74,7 +77,8 @@ namespace {
                             ScatteringAngleModel scattering_angle_model,
                             ScatteringUtils::AnisotropicCoefficientTable const& anisotropic_coefficients,
                             int* const energy_range_status,
-                            const amrex::RandomEngine& engine )
+                            const amrex::RandomEngine& engine,
+                            const amrex::ParticleReal eta = amrex::ParticleReal(0) )
     {
         using namespace amrex::literals;
         using namespace amrex::Math;
@@ -216,7 +220,17 @@ namespace {
         // If the incident direction is undefined, fall back to isotropic scattering.
         const auto local_scattering_angle_model = has_incident_direction ? scattering_angle_model : ScatteringAngleModel::Isotropic;
         const amrex::ParticleReal phi = 2.0_prt * MathConst::pi * amrex::Random(engine);
-        const amrex::ParticleReal costh = ParticleUtils::getRandomCosTheta(engine, local_scattering_angle_model, anisotropic_coefficients, E_kin_star_eV, energy_range_status);
+        amrex::ParticleReal costh;
+        if (local_scattering_angle_model == ScatteringAngleModel::Screened_Rutherford) {
+            // Sample the polar scattering angle from the screened Rutherford (Wentzel)
+            // distribution f(cos(theta)) = 2*eta*(eta+1)/(2*eta+1-cos(theta))^2, using
+            // the inverse-CDF relation cos(theta) = 1 - 2*eta*X/(1 - X + eta), X ~ U(0,1).
+            const amrex::ParticleReal X = amrex::Random(engine);
+            costh = 1._prt - 2._prt*eta*X/(1._prt - X + eta);
+            costh = amrex::max(-1._prt, amrex::min(1._prt, costh));
+        } else {
+            costh = ParticleUtils::getRandomCosTheta(engine, local_scattering_angle_model, anisotropic_coefficients, E_kin_star_eV, energy_range_status);
+        }
         ParticleUtils::rotateVector(n1x_star_out, n1y_star_out, n1z_star_out, phi, costh);
 
         // Scale the scattered direction to the outgoing COM momentum magnitude.

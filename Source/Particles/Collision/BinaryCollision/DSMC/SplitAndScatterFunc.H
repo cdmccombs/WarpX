@@ -232,6 +232,8 @@ public:
 #endif
 
         const int num_product_species = m_num_product_species;
+        const auto reaction_energy = m_reaction_energy;
+        const auto fragment_energy = m_fragment_energy;
 
         // Grab the masses of the true product species (slots 2 and 3)
         amrex::ParticleReal mass_slot2 = 0;
@@ -277,6 +279,27 @@ public:
                 const auto src0_idx = static_cast<int>(p_pair_indices_0[i]);
                 const auto src1_idx = static_cast<int>(p_pair_indices_1[i]);
 
+                // For the screened Rutherford angle model, evaluate the screening parameter
+                // at the collision energy. The collision energy is recomputed here from the
+                // reactant momenta using the same convention as the cross-section lookup (see
+                // CollisionFilterFunc.H); it is unused (and left at zero) for other models.
+                amrex::ParticleReal eta = 0._prt;
+                if (scattering_process.m_scattering_angle_model
+                    == ScatteringAngleModel::Screened_Rutherford) {
+                    constexpr amrex::ParticleReal me = PhysConst::m_e;
+                    const amrex::ParticleReal p1x = (m0 == 0) ? me*soa_0.m_rdata[PIdx::ux][src0_idx] : m0*soa_0.m_rdata[PIdx::ux][src0_idx];
+                    const amrex::ParticleReal p1y = (m0 == 0) ? me*soa_0.m_rdata[PIdx::uy][src0_idx] : m0*soa_0.m_rdata[PIdx::uy][src0_idx];
+                    const amrex::ParticleReal p1z = (m0 == 0) ? me*soa_0.m_rdata[PIdx::uz][src0_idx] : m0*soa_0.m_rdata[PIdx::uz][src0_idx];
+                    const amrex::ParticleReal p2x = (m1 == 0) ? me*soa_1.m_rdata[PIdx::ux][src1_idx] : m1*soa_1.m_rdata[PIdx::ux][src1_idx];
+                    const amrex::ParticleReal p2y = (m1 == 0) ? me*soa_1.m_rdata[PIdx::uy][src1_idx] : m1*soa_1.m_rdata[PIdx::uy][src1_idx];
+                    const amrex::ParticleReal p2z = (m1 == 0) ? me*soa_1.m_rdata[PIdx::uz][src1_idx] : m1*soa_1.m_rdata[PIdx::uz][src1_idx];
+                    amrex::ParticleReal E_coll_J, v_rel_COM, lab_to_COM;
+                    BinaryCollisionUtils::get_collision_parameters(
+                        p1x, p1y, p1z, p2x, p2y, p2z, m0, m1,
+                        E_coll_J, v_rel_COM, lab_to_COM);
+                    eta = scattering_process.getEta(E_coll_J / PhysConst::q_e);
+                }
+
                 TwoProductComputeProductMomenta(
                     soa_0.m_rdata[PIdx::ux][src0_idx],
                     soa_0.m_rdata[PIdx::uy][src0_idx],
@@ -294,7 +317,7 @@ public:
                     scattering_process.m_scattering_angle_model, // angular distribution of the products in the center-of-mass frame
                     ScatteringUtils::AnisotropicCoefficientTable{}, // pass empty table because Legendre-based anisotropic scattering is unsupported for DSMC
                     /*energy_range_status=*/nullptr,
-                    engine);
+                    engine, eta);
             }
 
             // Next perform all product-producing collisions
@@ -567,6 +590,106 @@ public:
                 uy3 += uCOM_y;
                 uz3 += uCOM_z;
             }
+            else if (process_type == ScatteringProcessType::DISSOCIATION)
+            {
+                // Dissociation of a molecule by impact of a (lighter) incident particle,
+                // e.g. e- + H2 -> e- + H + H. The incident species (slot 0) survives the
+                // collision, the target molecule (slot 1) is consumed, and two neutral
+                // fragments are created (slots 2 and 3). The incident particle loses
+                // `reaction_energy` (the impact-dissociation threshold); the two fragments
+                // additionally share `fragment_energy` (the Franck-Condon kinetic-energy
+                // release) back-to-back. Because no charge is created, this reaction cannot
+                // drive a charge-multiplication / field runaway.
+
+                // Surviving incident particle (slot 0): placed after the non-product copies,
+                // exactly as for ionization.
+                const auto slot0_idx = products_np_data[0] + no_product_total + with_product_offsets_data[i];
+                copy_species0[0](soa_products_data[0], soa_0, static_cast<int>(p_pair_indices_0[i]),
+                               static_cast<int>(slot0_idx), engine);
+                soa_products_data[0].m_rdata[PIdx::w][slot0_idx] = p_pair_reaction_weight[i];
+
+                // Two fragments (slots 2 and 3), both copied from the target molecule (slot 1).
+                const auto slot2_idx = products_np_data[2] + with_product_offsets_data[i];
+                copy_species1[2](soa_products_data[2], soa_1, static_cast<int>(p_pair_indices_1[i]),
+                                static_cast<int>(slot2_idx), engine);
+                soa_products_data[2].m_rdata[PIdx::w][slot2_idx] = p_pair_reaction_weight[i];
+
+                const auto slot3_idx = products_np_data[3] + with_product_offsets_data[i];
+                copy_species1[3](soa_products_data[3], soa_1, static_cast<int>(p_pair_indices_1[i]),
+                                static_cast<int>(slot3_idx), engine);
+                soa_products_data[3].m_rdata[PIdx::w][slot3_idx] = p_pair_reaction_weight[i];
+
+                auto& ux0 = soa_products_data[0].m_rdata[PIdx::ux][slot0_idx];
+                auto& uy0 = soa_products_data[0].m_rdata[PIdx::uy][slot0_idx];
+                auto& uz0 = soa_products_data[0].m_rdata[PIdx::uz][slot0_idx];
+                auto& ux2 = soa_products_data[2].m_rdata[PIdx::ux][slot2_idx];
+                auto& uy2 = soa_products_data[2].m_rdata[PIdx::uy][slot2_idx];
+                auto& uz2 = soa_products_data[2].m_rdata[PIdx::uz][slot2_idx];
+                auto& ux3 = soa_products_data[3].m_rdata[PIdx::ux][slot3_idx];
+                auto& uy3 = soa_products_data[3].m_rdata[PIdx::uy][slot3_idx];
+                auto& uz3 = soa_products_data[3].m_rdata[PIdx::uz][slot3_idx];
+
+                // Note: as in the ionization branch, in RZ/RCYLINDER geometry ux0/uy0 and ux2,3/uy2,3
+                // have already been rotated into each particle's own local curvilinear frame
+                // (theta = 0) by WarpXParticleContainer::TransformMomentumToCurvilinear() before any
+                // collision routine runs, so they are combined directly with no per-pair rotation.
+
+                // The two fragments currently both carry the target molecule's velocity.
+                const amrex::ParticleReal vmolx = ux2;
+                const amrex::ParticleReal vmoly = uy2;
+                const amrex::ParticleReal vmolz = uz2;
+
+                // Non-relativistic center-of-momentum velocity of incident (m0) + molecule (m1).
+                auto const uCOM_x = (m0 * ux0 + m1 * vmolx) / (m0 + m1);
+                auto const uCOM_y = (m0 * uy0 + m1 * vmoly) / (m0 + m1);
+                auto const uCOM_z = (m0 * uz0 + m1 * vmolz) / (m0 + m1);
+
+                // Incident particle momentum in the COM frame, and the collision energy.
+                ux0 -= uCOM_x;
+                uy0 -= uCOM_y;
+                uz0 -= uCOM_z;
+                const amrex::ParticleReal p_in = m0 * std::sqrt(ux0*ux0 + uy0*uy0 + uz0*uz0);
+                const amrex::ParticleReal E_coll = 0.5_prt * p_in * p_in * (1.0_prt/m0 + 1.0_prt/m1);
+                // Energy left for the incident + molecule-COM relative motion after paying the
+                // dissociation threshold (converted from eV to J). Clamped for numerical safety;
+                // the cross-section is 0 below threshold so this is >= 0 whenever this branch runs.
+                const amrex::ParticleReal E_out = amrex::max(0._prt, E_coll - reaction_energy * PhysConst::q_e);
+
+                // Step A: incident particle and the molecule's center of mass recoil back-to-back
+                // and isotropically in the COM frame, sharing E_out (collinear-momentum model).
+                const amrex::ParticleReal m_frag_tot = mass_slot2 + mass_slot3; // = m1 by mass conservation
+                const amrex::ParticleReal p_A = std::sqrt( 2.0_prt * E_out / (1.0_prt/m0 + 1.0_prt/m_frag_tot) );
+                amrex::ParticleReal na_x, na_y, na_z;
+                ParticleUtils::getRandomVector(na_x, na_y, na_z, engine);
+                ux0 = (p_A/m0) * na_x;
+                uy0 = (p_A/m0) * na_y;
+                uz0 = (p_A/m0) * na_z;
+                // Molecule center-of-mass velocity in the COM frame (momentum balance).
+                const amrex::ParticleReal vmcom_x = -(p_A/m_frag_tot) * na_x;
+                const amrex::ParticleReal vmcom_y = -(p_A/m_frag_tot) * na_y;
+                const amrex::ParticleReal vmcom_z = -(p_A/m_frag_tot) * na_z;
+
+                // Step B: the molecule splits into two fragments that recoil back-to-back and
+                // isotropically about the molecule's center of mass, with relative kinetic
+                // energy `fragment_energy` (two-body kinematics, valid for unequal masses).
+                const amrex::ParticleReal E_frag = fragment_energy * PhysConst::q_e;
+                const amrex::ParticleReal m_red  = mass_slot2 * mass_slot3 / m_frag_tot;
+                const amrex::ParticleReal v_rel  = std::sqrt( 2.0_prt * E_frag / m_red );
+                amrex::ParticleReal nb_x, nb_y, nb_z;
+                ParticleUtils::getRandomVector(nb_x, nb_y, nb_z, engine);
+                ux2 = vmcom_x + (mass_slot3/m_frag_tot) * v_rel * nb_x;
+                uy2 = vmcom_y + (mass_slot3/m_frag_tot) * v_rel * nb_y;
+                uz2 = vmcom_z + (mass_slot3/m_frag_tot) * v_rel * nb_z;
+                ux3 = vmcom_x - (mass_slot2/m_frag_tot) * v_rel * nb_x;
+                uy3 = vmcom_y - (mass_slot2/m_frag_tot) * v_rel * nb_y;
+                uz3 = vmcom_z - (mass_slot2/m_frag_tot) * v_rel * nb_z;
+
+                // Transform all products back to the lab frame.
+                ux0 += uCOM_x; uy0 += uCOM_y; uz0 += uCOM_z;
+                ux2 += uCOM_x; uy2 += uCOM_y; uz2 += uCOM_z;
+                ux3 += uCOM_x; uy3 += uCOM_y; uz3 += uCOM_z;
+
+            }
         });
 
         // Initialize the user runtime components
@@ -585,6 +708,10 @@ public:
 private:
     // How many different type of species the collision produces
     int m_num_product_species;
+    // If ionization or dissociation collisions are included, what is the energy cost
+    amrex::ParticleReal m_reaction_energy = 0.0;
+    // For dissociation: kinetic energy (in eV) released to the fragments (Franck-Condon energy).
+    amrex::ParticleReal m_fragment_energy = 0.0;
     // The scattering processes, in the same order as the input list (and as the indices encoded
     // in the per-pair mask). Used to look up, for each pair, the process type and energy penalty.
     amrex::Vector<ScatteringProcess> m_scattering_processes;
